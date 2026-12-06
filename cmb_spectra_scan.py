@@ -49,7 +49,8 @@ from Cascades.cascade.mckeen_bridge import (
 )
 
 BETAS = [0.0, 0.5, 0.9]
-SPEC_VERSION = 2          # x110: lines at their true x up to X_CUT = 110, recoil overflow above
+SPEC_VERSION = 3          # 3: KN photon cascade as a Markov chain + B.5 pairs + A.5 (booked) IC photon source, z_end = 1
+                          # 2: x110: lines at their true x up to X_CUT = 110, recoil overflow above
 
 
 def pkey(beta, dm, logtau):
@@ -66,7 +67,7 @@ def run_point_spectrum(beta, dm_MeV, logtau):
         return dict(status="skip_no_electron_energy", E_e_eV=E_e, T_n_eV=T_n)
     gamma_x, kw = 10.0**(-logtau), cs._pde_kw()
 
-    r_h = spectroxide.solve(dq_dz=make_mckeen_electron_dq_dz(E_e, gamma_x, cs.DEN_FAC, E_rest_eV=E_rest, x_cut=cs.X_CUT), **kw)
+    r_h = spectroxide.solve(dq_dz=make_mckeen_electron_dq_dz(E_e, gamma_x, cs.DEN_FAC, E_rest_eV=E_rest, x_cut=cs.X_CUT, x_top=cs.X_TOP), **kw)
     cs.check_pde_grid(r_h)
     src = make_mckeen_electron_photon_source(E_e, gamma_x, cs.DEN_FAC, x_max_factor=cs.X_CUT, x_min=cs.X_MIN, x_top=cs.X_TOP)
     r_p = spectroxide.solve(photon_source=src, x=cs.X_TABLE, **kw)
@@ -122,13 +123,13 @@ def run_gamma_spectrum(dm_MeV, logtau):
 
     # (1) photon cascade
     src_g = make_mckeen_photon_source(omega, gamma_x, cs.DEN_FAC, x_max_factor=cs.X_CUT, x_min=cs.X_MIN, x_top=cs.X_TOP)
-    rg_h = spectroxide.solve(dq_dz=make_mckeen_dq_dz(omega, gamma_x, cs.DEN_FAC, x_max_factor=cs.X_CUT), **kw)
+    rg_h = spectroxide.solve(dq_dz=make_mckeen_dq_dz(omega, gamma_x, cs.DEN_FAC, x_max_factor=cs.X_CUT, x_top=cs.X_TOP), **kw)
     cs.check_pde_grid(rg_h)
     rg_p = spectroxide.solve(photon_source=src_g, x=cs.X_TABLE, **kw)
     # (2) neutron beta-decay electron (same E_e as electron|beta=0)
     E_e, E_rest, _ = cs.electron_energies_eV(0.0, dm_MeV)
     src_e = make_mckeen_electron_photon_source(E_e, gamma_x, cs.DEN_FAC, x_max_factor=cs.X_CUT, x_min=cs.X_MIN, x_top=cs.X_TOP)
-    re_h = spectroxide.solve(dq_dz=make_mckeen_electron_dq_dz(E_e, gamma_x, cs.DEN_FAC, E_rest_eV=E_rest, x_cut=cs.X_CUT), **kw)
+    re_h = spectroxide.solve(dq_dz=make_mckeen_electron_dq_dz(E_e, gamma_x, cs.DEN_FAC, E_rest_eV=E_rest, x_cut=cs.X_CUT, x_top=cs.X_TOP), **kw)
     re_p = spectroxide.solve(photon_source=src_e, x=cs.X_TABLE, **kw)
 
     runs = {"heat_g": rg_h, "phot_g": rg_p, "heat_e": re_h, "phot_e": re_p}
@@ -278,7 +279,7 @@ def main():
                 sys.exit(f"--logtau-min/max must be multiples of 0.5 (got {v})")
         if args.logtau_max < args.logtau_min:
             sys.exit("--logtau-max < --logtau-min")
-        lt_grid = np.arange(args.logtau_min, args.logtau_max + 1e-9, 0.5)
+        lt_grid = cs.LOGTAU_GRID[(cs.LOGTAU_GRID >= args.logtau_min - 1e-9) & (cs.LOGTAU_GRID <= args.logtau_max + 1e-9)]   # grid points of LOGTAU_GRID in [min, max]
 
     def snap_dm(d):
         i = int(np.argmin(np.abs(cs.DM_GRID_CMB - d)))
@@ -286,12 +287,15 @@ def main():
             sys.exit(f"dm={d:g} is not in the grid: {[float(x) for x in cs.DM_GRID_CMB]}")
         return float(cs.DM_GRID_CMB[i])
 
-    dms = [snap_dm(d) for d in (args.dm if args.dm else cs.DM_GRID_CMB)]
     betas = [float(b) for b in args.betas]
     if args.points:
+        # the CSV defines the points: any Delta m (no snapping to DM_GRID_CMB); --dm only selects this machine's share
+        dms = [round(float(d), 6) for d in args.dm] if args.dm else []
         with open(args.points) as fh:
-            rows = [(float(r["beta"]), snap_dm(float(r["dm_MeV"])), round(float(r["logtau"]), 3))
+            rows = [(float(r["beta"]), round(float(r["dm_MeV"]), 6), round(float(r["logtau"]), 3))
                     for r in csv.DictReader(fh)]
+        if not dms:
+            dms = sorted({r[1] for r in rows})
         if args.dm:                                    # only this machine's Delta m values
             rows = [r for r in rows if r[1] in dms]
         combos = []
@@ -301,6 +305,7 @@ def main():
             combos += sorted({("gamma", None, dm, lt) for _, dm, lt in rows})
         betas = sorted({b for _, b, _, _ in combos if b is not None})
     else:
+        dms = [snap_dm(d) for d in (args.dm if args.dm else cs.DM_GRID_CMB)]
         combos = []
         if "electron" in args.families:
             combos += [("electron", b, dm, float(lt)) for b in betas for dm in dms for lt in lt_grid]
